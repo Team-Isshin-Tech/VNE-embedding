@@ -37,10 +37,11 @@ def test_silhouette_extraction():
     
     # Get semantic IDs and embeddings
     print("Getting semantic clusters...")
-    semantic_ids, embeddings = get_semantic_ids_embedding(responses, sbert_model)
+    semantic_ids, embeddings, processing_info = get_semantic_ids_embedding(responses, sbert_model)
     
     print(f"Found {len(set(semantic_ids))} clusters: {semantic_ids}")
     print(f"Embeddings shape: {embeddings.shape}")
+    print(f"Processing info: {processing_info}")
     
     # Create some mock log likelihoods
     log_likelihoods = np.random.normal(0, 1, len(responses))

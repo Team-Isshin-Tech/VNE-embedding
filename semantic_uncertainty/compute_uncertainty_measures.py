@@ -11,7 +11,6 @@ from uncertainty.data.data_utils import load_ds
 from uncertainty.uncertainty_measures.p_ik import get_p_ik
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_entailment
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_embedding
-from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_embedding_with_postprocessing
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id_silhouttee
 from uncertainty.uncertainty_measures.semantic_entropy import predictive_entropy
@@ -282,8 +281,7 @@ def main(args):
 
             # ========== 2) SBERT auto-K (with post-processing for low silhouette) ==========
             # Condition on the question using delta - with improved parameters and post-processing
-            sem_ids_emb, emb_mat, clustering_info = get_semantic_ids_embedding_with_postprocessing(
-                responses_sbert, sbert_model, silhouette_threshold=0.4, enable_postprocessing=True)
+            sem_ids_emb, emb_mat, clustering_info = get_semantic_ids_embedding(responses_sbert, sbert_model)
             
             # Log post-processing results if applied
             if clustering_info.get('postprocessing_applied', False):

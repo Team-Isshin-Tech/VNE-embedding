@@ -97,7 +97,9 @@ class HuggingfaceModel(BaseModel):
 
             if model_name.endswith('-8bit'):
                 kwargs = {'quantization_config': BitsAndBytesConfig(
-                    load_in_8bit=True,)}
+                    load_in_8bit=True,
+                    llm_int8_enable_fp32_cpu_offload=True,
+                )}
                 model_name = model_name[:-len('-8bit')]
                 eightbit = True
             else:
@@ -157,10 +159,14 @@ class HuggingfaceModel(BaseModel):
                 model_name = model_name[:-len('-8bit')]
             if model_name.endswith('-4bit'):
                 kwargs = {'quantization_config': BitsAndBytesConfig(
-                    load_in_4bit=True,)}
+                    load_in_8bit=True,
+                    llm_int8_enable_fp32_cpu_offload=True,
+                )}
                 model_name = model_name[:-len('-4bit')]
-            else:
-                kwargs = {}
+                kwargs = {'quantization_config': BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    llm_int8_enable_fp32_cpu_offload=True,
+                )}
 
             model_id = f'mistralai/{model_name}'
             self.tokenizer = AutoTokenizer.from_pretrained(
@@ -181,7 +187,9 @@ class HuggingfaceModel(BaseModel):
                 clean_up_tokenization_spaces=False)
 
             kwargs = {'quantization_config': BitsAndBytesConfig(
-                load_in_8bit=True,)}
+                load_in_8bit=True,
+                llm_int8_enable_fp32_cpu_offload=True,
+            )}
 
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_id,

@@ -69,6 +69,34 @@ def create_question_report_data(uncertainty_data, generations_data):
     deberta_semantic_ids = uncertainty_data.get('deberta_semantic_ids', [])
     
     num_questions = len(questions)
+
+    # Try to locate per-question processing_info saved in the uncertainty_data.
+    # Different pipeline runs may store this under different keys; try common candidates
+    processing_infos = None
+    candidate_keys = [
+        'per_question_processing_info', 'per_question_infos', 'processing_infos',
+        'per_question_processing', 'per_question_processing_infos', 'processing_info_list',
+        'per_question_processing_info_list', 'per_question_processing_info'
+    ]
+    for key in candidate_keys:
+        val = uncertainty_data.get(key)
+        if isinstance(val, list) and len(val) == num_questions and all(isinstance(x, dict) for x in val):
+            # heuristic: check for kmedoids keys in at least one entry
+            if any(('kmedoids_n_iter' in x or 'kmedoids_iter_per_k' in x) for x in val):
+                processing_infos = val
+                break
+
+    # Fallback: scan through values in uncertainty_data to find a matching list
+    if processing_infos is None:
+        for v in uncertainty_data.values():
+            if isinstance(v, list) and len(v) == num_questions and all(isinstance(x, dict) for x in v):
+                if any(('kmedoids_n_iter' in x or 'kmedoids_iter_per_k' in x) for x in v):
+                    processing_infos = v
+                    break
+
+    # If still None, create placeholder list of None
+    if processing_infos is None:
+        processing_infos = [None] * num_questions
     
     for i in range(num_questions):
         question_data = {
@@ -87,7 +115,18 @@ def create_question_report_data(uncertainty_data, generations_data):
         # Try to get low temperature answer (usually the first response)
         if question_data['high_temp_answers']:
             question_data['low_temp_answer'] = question_data['high_temp_answers'][0]
-        
+
+        # Attach iteration diagnostics from processing_infos if present
+        pinfo = processing_infos[i] if i < len(processing_infos) else None
+        if isinstance(pinfo, dict):
+            question_data['kmeans_n_iter'] = pinfo.get('kmeans_n_iter')
+            question_data['kmeans_max_iter'] = pinfo.get('kmeans_max_iter')
+            question_data['kmeans_iter_per_k'] = pinfo.get('kmeans_iter_per_k')
+        else:
+            question_data['kmeans_n_iter'] = None
+            question_data['kmeans_max_iter'] = None
+            question_data['kmeans_iter_per_k'] = None
+
         questions_data.append(question_data)
     
     return questions_data
@@ -192,6 +231,24 @@ def create_question_page(question_data, styles):
         ['Embedding + Silhouette SE', format_score(question_data['embedding_silhouette_se'])],
         ['Average Silhouette Score', format_score(question_data['avg_silhouette_score'])]
     ]
+
+    # KMedoids iteration diagnostics (if available in question_data)
+    kmedoids_n_iter = question_data.get('kmedoids_n_iter', None)
+    kmedoids_max_iter = question_data.get('kmedoids_max_iter', None)
+    kmedoids_iter_per_k = question_data.get('kmedoids_iter_per_k', None)
+
+    if kmedoids_n_iter is not None:
+        metrics_data.append(['KMedoids iterations (final)', str(kmedoids_n_iter)])
+    if kmedoids_max_iter is not None:
+        metrics_data.append(['KMedoids max_iter', str(kmedoids_max_iter)])
+    if kmedoids_iter_per_k:
+        # Format per-k map into a short string, e.g. "k=2:5, k=3:12"
+        try:
+            iter_items = [f"k={k}:{v}" for k, v in sorted(kmedoids_iter_per_k.items())]
+            iter_map_str = ", ".join(iter_items)
+        except Exception:
+            iter_map_str = str(kmedoids_iter_per_k)
+        metrics_data.append(['KMedoids iterations per k', iter_map_str])
     
     metrics_table = Table(metrics_data, colWidths=[2.5*inch, 3*inch])
     metrics_table.setStyle(TableStyle([
