@@ -101,6 +101,7 @@ def main(args):
 
     
     sbert_model = SentenceTransformer('all-mpnet-base-v2')
+    # sbert_model = SentenceTransformer('intfloat/e5-base-v2')
 
     
     
