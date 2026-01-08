@@ -15,6 +15,14 @@ from uncertainty.utils import openai as oai
 from uncertainty.utils import utils
 from sklearn.metrics.pairwise import cosine_similarity
 
+try:
+    import igraph as ig
+    import leidenalg
+    IGRAPH_AVAILABLE = True
+except ImportError:
+    IGRAPH_AVAILABLE = False
+    logging.warning("igraph/leidenalg not available; multi-layer Leiden clustering disabled")
+
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -472,3 +480,186 @@ def cluster_assignment_entropy(semantic_ids):
     assert np.isclose(probabilities.sum(), 1)
     entropy = - (probabilities * np.log(probabilities)).sum()
     return entropy
+
+
+def get_semantic_ids_multiplex_leiden(
+    strings_list,
+    embeddings,
+    deberta_model,
+    example=None,
+    layer_weights=(1.0, 1.0, 0.5, 1.0),
+    seed=42
+):
+    """Multi-layer Leiden clustering using igraph.
+    
+    Builds a 4-layer multiplex graph:
+    - Layer 0 (SBERT): cosine similarity of embeddings
+    - Layer 1 (Entailment): probability of entailment from DeBERTa
+    - Layer 2 (Neutral): probability of neutral from DeBERTa
+    - Layer 3 (Non-contradiction): 1 - contradiction probability
+    
+    Uses Leiden algorithm for clustering. Fails if igraph/leidenalg unavailable.
+    
+    Args:
+        strings_list: List of response strings
+        embeddings: SBERT embeddings (n_samples, embedding_dim)
+        deberta_model: Entailment model for computing probabilities
+        example: Optional example for DeBERTa computation
+        layer_weights: Tuple of weights for each layer (SBERT, Entailment, Neutral, Non-contradiction)
+        seed: Random seed for reproducibility
+        
+    Returns:
+        semantic_ids: cluster assignment [0..K-1]
+        graph_info: dict with edges, weights, embeddings, partition info
+    """
+    
+    if not IGRAPH_AVAILABLE:
+        logging.error("igraph/leidenalg not available; multiplex Leiden clustering disabled")
+        return None, {'error': 'igraph/leidenalg not available'}
+    
+    n = len(strings_list)
+    if n < 2:
+        return [0] * n, {'error': 'Too few samples for graph clustering'}
+    
+    np.random.seed(seed)
+    
+    try:
+        # Layer 0: SBERT cosine similarity
+        embeddings_normalized = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12)
+        similarity_matrix = cosine_similarity(embeddings_normalized)
+        np.fill_diagonal(similarity_matrix, 0)
+        similarity_matrix = (similarity_matrix + 1) / 2.0  # Map [-1,1] to [0,1]
+        
+        # Layers 1-3: DeBERTa probabilities
+        deberta_scores = np.zeros((n, n, 3))  # [entail, neutral, contradict]
+        
+        for i in range(n):
+            for j in range(i+1, n):
+                try:
+                    if hasattr(deberta_model, 'get_implication_proba'):
+                        pvec_ij = deberta_model.get_implication_proba(strings_list[i], strings_list[j], example=example)
+                        pvec_ji = deberta_model.get_implication_proba(strings_list[j], strings_list[i], example=example)
+                        p_e = float((pvec_ij[0] + pvec_ji[0]) / 2.0)
+                        p_n = float((pvec_ij[1] + pvec_ji[1]) / 2.0)
+                        p_c = float((pvec_ij[2] + pvec_ji[2]) / 2.0)
+                    else:
+                        score_ij = deberta_model.check_implication(strings_list[i], strings_list[j], example=example)
+                        score_ji = deberta_model.check_implication(strings_list[j], strings_list[i], example=example)
+                        p_e = (1.0 if score_ij == 2 else 0.0) + (1.0 if score_ji == 2 else 0.0)
+                        p_e /= 2.0
+                        p_n = (1.0 if score_ij == 1 else 0.0) + (1.0 if score_ji == 1 else 0.0)
+                        p_n /= 2.0
+                        p_c = (1.0 if score_ij == 0 else 0.0) + (1.0 if score_ji == 0 else 0.0)
+                        p_c /= 2.0
+                    
+                    deberta_scores[i, j] = [p_e, p_n, p_c]
+                    deberta_scores[j, i] = [p_e, p_n, p_c]
+                except Exception as e:
+                    logging.warning(f"DeBERTa check_implication failed for ({i},{j}): {e}")
+                    deberta_scores[i, j] = [0.0, 0.0, 0.0]
+                    deberta_scores[j, i] = [0.0, 0.0, 0.0]
+        
+        # Prepare layer weights
+        w0 = similarity_matrix
+        w1 = deberta_scores[:, :, 0]  # Entailment
+        w2 = deberta_scores[:, :, 1]  # Neutral
+        w3 = 1.0 - deberta_scores[:, :, 2]  # Non-contradiction
+        
+        # Handle NaN/inf
+        w0 = np.nan_to_num(w0, nan=0.0, posinf=1.0, neginf=0.0)
+        w1 = np.nan_to_num(w1, nan=0.0, posinf=1.0, neginf=0.0)
+        w2 = np.nan_to_num(w2, nan=0.0, posinf=1.0, neginf=0.0)
+        w3 = np.nan_to_num(w3, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        # Build igraph multiplex
+        graph = ig.Graph(n, directed=False)
+        edges_list = []
+        edge_weights_list = [[], [], [], []]
+        
+        # Create fully connected graph
+        for i in range(n):
+            for j in range(i+1, n):
+                edges_list.append((i, j))
+                edge_weights_list[0].append(float(w0[i, j]))
+                edge_weights_list[1].append(float(w1[i, j]))
+                edge_weights_list[2].append(float(w2[i, j]))
+                edge_weights_list[3].append(float(w3[i, j]))
+        
+        graph.add_edges(edges_list)
+        
+        # Store edge weights for each layer
+        for layer_idx, weights in enumerate(edge_weights_list):
+            graph.es[f'weight_layer{layer_idx}'] = weights
+        
+        logging.info(f"Multi-layer Leiden graph: {n} nodes, {len(edges_list)} edges")
+        
+        # Compute weighted edge weights across layers
+        total_layer_weight = float(sum(layer_weights)) if sum(layer_weights) > 0 else 1.0
+        weighted_weights = []
+        for edge_idx in range(graph.ecount()):
+            w = (
+                layer_weights[0] * graph.es[edge_idx]['weight_layer0'] +
+                layer_weights[1] * graph.es[edge_idx]['weight_layer1'] +
+                layer_weights[2] * graph.es[edge_idx]['weight_layer2'] +
+                layer_weights[3] * graph.es[edge_idx]['weight_layer3']
+            ) / total_layer_weight
+            weighted_weights.append(float(w))
+        
+        graph.es['weight'] = weighted_weights
+        
+        # Try multiplex Leiden if available
+        semantic_ids = None
+        try:
+            if hasattr(leidenalg, 'find_partition_multiplex'):
+                # Build one igraph.Graph per layer
+                layer_graphs = []
+                for layer_idx in range(4):
+                    g_layer = ig.Graph(n, edges=edges_list)
+                    g_layer.es['weight'] = [float(v) for v in edge_weights_list[layer_idx]]
+                    layer_graphs.append(g_layer)
+                
+                # Run multiplex Leiden
+                partition = leidenalg.find_partition_multiplex(
+                    layer_graphs,
+                    leidenalg.RBConfigurationVertexPartition,
+                    layer_weights=layer_weights,
+                    seed=seed
+                )
+                semantic_ids = partition.membership
+        except Exception:
+            semantic_ids = None
+        
+        # Fallback to single-layer weighted Leiden
+        if semantic_ids is None:
+            partition = leidenalg.find_partition(
+                graph,
+                leidenalg.RBConfigurationVertexPartition,
+                weights='weight',
+                seed=seed
+            )
+            semantic_ids = partition.membership
+        
+        # Remap cluster IDs to contiguous [0..K-1]
+        unique_ids = sorted(set(semantic_ids))
+        remap = {old: new for new, old in enumerate(unique_ids)}
+        semantic_ids = [remap[cid] for cid in semantic_ids]
+        
+        graph_info = {
+            'graph': graph,
+            'embeddings': embeddings,
+            'similarity_matrix': similarity_matrix,
+            'deberta_scores': deberta_scores,
+            'semantic_ids': semantic_ids,
+            'edge_weights': [edge_weights_list[i] for i in range(4)],
+            'edges': edges_list,
+            'layer_weights': layer_weights,
+            'n_clusters': len(unique_ids),
+        }
+        
+        return semantic_ids, graph_info
+        
+    except Exception as e:
+        logging.error(f"Multi-layer Leiden clustering failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, {'error': str(e)}

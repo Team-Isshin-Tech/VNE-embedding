@@ -11,6 +11,7 @@ from uncertainty.data.data_utils import load_ds
 from uncertainty.uncertainty_measures.p_ik import get_p_ik
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_entailment
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_embedding
+from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_multiplex_leiden
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id_silhouttee
 from uncertainty.uncertainty_measures.semantic_entropy import predictive_entropy
@@ -178,6 +179,7 @@ def main(args):
     result_dict['semantic_ids'] = []
     result_dict['embedding_semantic_ids'] = []
     result_dict['deberta_semantic_ids'] = []
+    result_dict['leiden_semantic_ids'] = []
     result_dict['clustering_info'] = []
 
     validation_generations_pickle = restore('validation_generations.pkl')
@@ -190,7 +192,7 @@ def main(args):
     count = 0  # pylint: disable=invalid-name
 
     entropies = defaultdict(list)
-    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE',
+    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE',
             'regular_entropy', 'cluster_assignment_entropy']:
         entropies.setdefault(k, [])
 
@@ -319,6 +321,26 @@ def main(args):
             # ----- optional: cluster assignment entropy for quick sanity checks -----
             entropies['cluster_assignment_entropy'].append(cluster_assignment_entropy(sem_ids_emb))
 
+            # ========== 4) Multi-layer Leiden clustering ==========
+            try:
+                sem_ids_leiden, leiden_info = get_semantic_ids_multiplex_leiden(
+                    responses, embeddings=emb_mat, deberta_model=entailment_model,
+                    example=example, seed=42
+                )
+                if sem_ids_leiden is not None:
+                    result_dict['leiden_semantic_ids'].append(sem_ids_leiden)
+                    log_masses_leiden = logsumexp_by_id(sem_ids_leiden, log_liks_agg, agg='sum_normalized')
+                    se_leiden = predictive_entropy_rao(np.array(log_masses_leiden, dtype=float))
+                    entropies['leiden_SE'].append(float(se_leiden))
+                else:
+                    logging.warning("multiplex_leiden returned None; recording NaN. Err=%s", leiden_info.get('error', 'Unknown'))
+                    entropies['leiden_SE'].append(np.nan)
+                    result_dict['leiden_semantic_ids'].append("Error")
+            except Exception as e:
+                logging.warning("leiden_SE failed; recording NaN. Err=%s", e)
+                entropies['leiden_SE'].append(np.nan)
+                result_dict['leiden_semantic_ids'].append("Error")
+
             # # Compute semantic ids.
             # semantic_ids = get_semantic_ids(
             #     responses, model=entailment_model,
@@ -382,7 +404,7 @@ def main(args):
     y = np.array(result_dict['validation_is_false'], dtype=float)
 
     auroc = {}
-    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE']:
+    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE']:
         s = np.array(entropies[k], dtype=float)
         mask = ~np.isnan(s)
         if mask.sum() > 1 and len(np.unique(y[mask])) > 1:
@@ -393,12 +415,14 @@ def main(args):
     logging.info("AUROC (deberta_SE): %.4f", auroc['deberta_SE'])
     logging.info("AUROC (embedding_SE): %.4f", auroc['embedding_SE'])
     logging.info("AUROC (embedding_silhouttee_SE): %.4f", auroc['embedding_silhouttee_SE'])
+    logging.info("AUROC (leiden_SE): %.4f", auroc['leiden_SE'])
 
     # log to W&B
     wandb.log({
         "auroc/deberta_SE": auroc['deberta_SE'],
         "auroc/embedding_SE": auroc['embedding_SE'],
         "auroc/embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
+        "auroc/leiden_SE": auroc['leiden_SE'],
     })
 
     # stash in result_dict for analyze step
@@ -406,6 +430,7 @@ def main(args):
         "deberta_SE": auroc['deberta_SE'],
         "embedding_SE": auroc['embedding_SE'],
         "embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
+        "leiden_SE": auroc['leiden_SE'],
     })
 
 
