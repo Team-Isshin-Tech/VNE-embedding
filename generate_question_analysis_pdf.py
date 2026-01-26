@@ -64,6 +64,9 @@ def create_question_report_data(uncertainty_data, generations_data):
     embedding_silhouette_se = uncertainty_measures.get('embedding_silhouttee_SE', [])
     avg_silhouette = uncertainty_measures.get('avg_silhouette_score', [])
     
+    # Get von Neumann entropy graph info (contains pairwise DeBERTa scores)
+    von_neumann_graph_info = uncertainty_data.get('von_neumann_graph_info', [])
+    
     # Get semantic IDs
     embedding_semantic_ids = uncertainty_data.get('embedding_semantic_ids', [])
     deberta_semantic_ids = uncertainty_data.get('deberta_semantic_ids', [])
@@ -109,8 +112,15 @@ def create_question_report_data(uncertainty_data, generations_data):
             'embedding_se': embedding_se[i] if i < len(embedding_se) else np.nan,
             'deberta_se': deberta_se[i] if i < len(deberta_se) else np.nan,
             'embedding_silhouette_se': embedding_silhouette_se[i] if i < len(embedding_silhouette_se) else np.nan,
-            'avg_silhouette_score': avg_silhouette[i] if i < len(avg_silhouette) else np.nan
+            'avg_silhouette_score': avg_silhouette[i] if i < len(avg_silhouette) else np.nan,
+            'pairwise_deberta_scores': None
         }
+        
+        # Extract pairwise DeBERTa scores if available
+        if i < len(von_neumann_graph_info) and isinstance(von_neumann_graph_info[i], dict):
+            pairwise_scores = von_neumann_graph_info[i].get('pairwise_deberta_scores', [])
+            if pairwise_scores:
+                question_data['pairwise_deberta_scores'] = pairwise_scores
         
         # Try to get low temperature answer (usually the first response)
         if question_data['high_temp_answers']:
@@ -218,6 +228,80 @@ def create_question_page(question_data, styles):
         answer_text = str(answer).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
         content.append(Paragraph(f"{idx+1}. {answer_text}", styles['Answer']))
     content.append(Spacer(1, 15))
+    
+    # Pairwise DeBERTa Scores
+    if question_data.get('pairwise_deberta_scores'):
+        content.append(Paragraph("<b>Pairwise DeBERTa Classification Scores:</b>", styles['SectionHeader']))
+        pairwise_data = [['Pair', 'Direction', 'Entail', 'Neutral', 'Contradict']]
+        
+        for score_info in question_data['pairwise_deberta_scores']:  # Show all pairs
+            pair = score_info.get('pair', ('?', '?'))
+            
+            # i→j scores
+            e_ij = score_info.get('entail_ij', 0.0)
+            n_ij = score_info.get('neutral_ij', 0.0)
+            c_ij = score_info.get('contradict_ij', 0.0)
+            
+            # j→i scores
+            e_ji = score_info.get('entail_ji', 0.0)
+            n_ji = score_info.get('neutral_ji', 0.0)
+            c_ji = score_info.get('contradict_ji', 0.0)
+            
+            # Average scores
+            e_avg = score_info.get('entail_avg', 0.0)
+            n_avg = score_info.get('neutral_avg', 0.0)
+            c_avg = score_info.get('contradict_avg', 0.0)
+            
+            # Add rows for i→j
+            pairwise_data.append([
+                f"({pair[0]},{pair[1]})",
+                "→",
+                f"{e_ij:.3f}",
+                f"{n_ij:.3f}",
+                f"{c_ij:.3f}"
+            ])
+            
+            # Add rows for j→i
+            pairwise_data.append([
+                "",
+                "←",
+                f"{e_ji:.3f}",
+                f"{n_ji:.3f}",
+                f"{c_ji:.3f}"
+            ])
+            
+            # Add row for average
+            pairwise_data.append([
+                "",
+                "avg",
+                f"{e_avg:.3f}",
+                f"{n_avg:.3f}",
+                f"{c_avg:.3f}"
+            ])
+        
+        pairwise_table = Table(pairwise_data, colWidths=[0.8*inch, 0.6*inch, 0.8*inch, 0.8*inch, 0.8*inch])
+        pairwise_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.lightblue),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.lightblue, colors.lightcyan, colors.lightyellow])
+        ]))
+        
+        content.append(pairwise_table)
+        content.append(Spacer(1, 10))
+        
+        # Show total pairs count
+        total_pairs = len(question_data['pairwise_deberta_scores'])
+        content.append(Paragraph(
+            f"<i>Total pairs: {total_pairs}</i>",
+            styles['Normal']
+        ))
+        content.append(Spacer(1, 15))
     
     # Metrics table
     content.append(Paragraph("<b>Analysis Metrics:</b>", styles['SectionHeader']))

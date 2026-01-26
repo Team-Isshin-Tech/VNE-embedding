@@ -12,6 +12,7 @@ from uncertainty.uncertainty_measures.p_ik import get_p_ik
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_entailment
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_embedding
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_multiplex_leiden
+from uncertainty.uncertainty_measures.semantic_entropy import compute_von_neumann_entropy
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id_silhouttee
 from uncertainty.uncertainty_measures.semantic_entropy import predictive_entropy
@@ -193,7 +194,7 @@ def main(args):
 
     entropies = defaultdict(list)
     for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE',
-            'regular_entropy', 'cluster_assignment_entropy']:
+            'regular_entropy', 'cluster_assignment_entropy', 'von_neumann_entropy']:
         entropies.setdefault(k, [])
 
     def is_answerable(generation):
@@ -265,6 +266,7 @@ def main(args):
             entropies['regular_entropy'].append(predictive_entropy(log_liks_agg))
 
             # ========== 1) DeBERTa (entailment) clustering ==========
+            sem_ids_deb = None  # Initialize to prevent UnboundLocalError if try block fails
             try:
                 sem_ids_deb = get_semantic_ids_entailment(
                     responses, model=entailment_model,
@@ -341,6 +343,25 @@ def main(args):
                 entropies['leiden_SE'].append(np.nan)
                 result_dict['leiden_semantic_ids'].append("Error")
 
+            # ========== 5) Von Neumann Entropy ==========
+            try:
+                # Use the already-initialized entailment model (DeBERTa or LLM)
+                vn_entropy, vn_info = compute_von_neumann_entropy(
+                    emb_mat, entailment_model, responses, example=example
+                )
+                entropies['von_neumann_entropy'].append(float(vn_entropy))
+                
+                # Store graph info containing pairwise DeBERTa scores for PDF visualization
+                if 'von_neumann_graph_info' not in result_dict:
+                    result_dict['von_neumann_graph_info'] = []
+                result_dict['von_neumann_graph_info'].append(vn_info)
+            except Exception as e:
+                logging.warning("von_neumann_entropy failed; recording NaN. Err=%s", e)
+                entropies['von_neumann_entropy'].append(np.nan)
+                if 'von_neumann_graph_info' not in result_dict:
+                    result_dict['von_neumann_graph_info'] = []
+                result_dict['von_neumann_graph_info'].append({'error': str(e)})
+
             # # Compute semantic ids.
             # semantic_ids = get_semantic_ids(
             #     responses, model=entailment_model,
@@ -363,7 +384,7 @@ def main(args):
             # entropies['semantic_entropy'].append(pe)
 
             # pylint: disable=invalid-name
-            log_str = 'semantic_ids: %s, avg_token_log_likelihoods: %s, entropies: %s'
+            log_str = 'embedding_ids: %s, entropies: %s'
             entropies_fmt = ', '.join([f'{i}:{j[-1]:.2f}' for i, j in entropies.items()])
             # pylint: enable=invalid-name
             logging.info(80*'#')
@@ -380,8 +401,8 @@ def main(args):
             logging.info(most_likely_answer['accuracy'])
             logging.info('High Temp Generation:')
             logging.info([r[0] for r in full_responses])
-            logging.info('High Temp Generation:')
-            logging.info(log_str, sem_ids_emb, sem_ids_deb, log_liks_agg, entropies_fmt)
+            logging.info('High Temp Generation entropies:')
+            logging.info(log_str, sem_ids_emb, entropies_fmt)
 
         if args.compute_p_true_in_compute_stage:
             p_true = p_true_utils.calculate_p_true(
@@ -404,7 +425,7 @@ def main(args):
     y = np.array(result_dict['validation_is_false'], dtype=float)
 
     auroc = {}
-    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE']:
+    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE', 'von_neumann_entropy']:
         s = np.array(entropies[k], dtype=float)
         mask = ~np.isnan(s)
         if mask.sum() > 1 and len(np.unique(y[mask])) > 1:
@@ -416,6 +437,7 @@ def main(args):
     logging.info("AUROC (embedding_SE): %.4f", auroc['embedding_SE'])
     logging.info("AUROC (embedding_silhouttee_SE): %.4f", auroc['embedding_silhouttee_SE'])
     logging.info("AUROC (leiden_SE): %.4f", auroc['leiden_SE'])
+    logging.info("AUROC (von_neumann_entropy): %.4f", auroc['von_neumann_entropy'])
 
     # log to W&B
     wandb.log({
@@ -423,6 +445,7 @@ def main(args):
         "auroc/embedding_SE": auroc['embedding_SE'],
         "auroc/embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
         "auroc/leiden_SE": auroc['leiden_SE'],
+        "auroc/von_neumann_entropy": auroc['von_neumann_entropy'],
     })
 
     # stash in result_dict for analyze step
@@ -431,6 +454,7 @@ def main(args):
         "embedding_SE": auroc['embedding_SE'],
         "embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
         "leiden_SE": auroc['leiden_SE'],
+        "von_neumann_entropy": auroc['von_neumann_entropy'],
     })
 
 

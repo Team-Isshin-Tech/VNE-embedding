@@ -38,15 +38,16 @@ class EntailmentDeberta(BaseEntailment):
             "microsoft/deberta-v2-xlarge-mnli").to(DEVICE)
 
     def check_implication(self, text1, text2, *args, **kwargs):
-        inputs = self.tokenizer(text1, text2, return_tensors="pt").to(DEVICE)
-        # The model checks if text1 -> text2, i.e. if text2 follows from text1.
-        # check_implication('The weather is good', 'The weather is good and I like you') --> 1
-        # check_implication('The weather is good and I like you', 'The weather is good') --> 2
-        outputs = self.model(**inputs)
-        logits = outputs.logits
-        # Deberta-mnli returns `neutral` and `entailment` classes at indices 1 and 2.
-        largest_index = torch.argmax(F.softmax(logits, dim=1))  # pylint: disable=no-member
-        prediction = largest_index.cpu().item()
+        # Run model in eval mode without gradient computation for determinism and efficiency
+        self.model.eval()
+        with torch.no_grad():
+            inputs = self.tokenizer(text1, text2, return_tensors="pt", truncation=True, max_length=512).to(DEVICE)
+            outputs = self.model(**inputs)
+            logits = outputs.logits
+            # DeBERTa-MNLI label order: [0=contradiction, 1=neutral, 2=entailment]
+            largest_index = torch.argmax(F.softmax(logits, dim=1))  # pylint: disable=no-member
+            prediction = largest_index.cpu().item()
+        
         if os.environ.get('DEBERTA_FULL_LOG', False):
             logging.info('Deberta Input: %s -> %s', text1, text2)
             logging.info('Deberta Prediction: %s', prediction)
@@ -157,8 +158,8 @@ class EntailmentLlama(EntailmentLLM):
         prompt = f"""We are evaluating answers to the question \"{question}\"\n"""
         prompt += "Here are two possible answers:\n"
         prompt += f"Possible Answer 1: {text1}\nPossible Answer 2: {text2}\n"
-        prompt += "Does Possible Answer 1 semantically entail Possible Answer 2? Respond only with entailment, contradiction, or neutral.\n"""
-        prompt += "Response:"""
+        prompt += "Does Possible Answer 1 semantically entail Possible Answer 2? Respond only with entailment, contradiction, or neutral.\n"
+        prompt += "Response:"
 
         return prompt
 
@@ -425,9 +426,9 @@ def logsumexp_by_id(semantic_ids, log_likelihoods, agg='sum_normalized'):
         # Find positions in `semantic_ids` which belong to the active `uid`.
         id_indices = [pos for pos, x in enumerate(semantic_ids) if x == uid]
         # Gather log likelihoods at these indices.
-        id_log_likelihoods = [log_likelihoods[i] for i in id_indices]
+        id_log_likelihoods = np.array([log_likelihoods[i] for i in id_indices])
         if agg == 'sum_normalized':
-            # log_lik_norm = id_log_likelihoods - np.prod(log_likelihoods)
+            # Normalize by total log probability
             log_lik_norm = id_log_likelihoods - np.log(np.sum(np.exp(log_likelihoods)))
             logsumexp_value = np.log(np.sum(np.exp(log_lik_norm)))
         else:
@@ -487,7 +488,7 @@ def get_semantic_ids_multiplex_leiden(
     embeddings,
     deberta_model,
     example=None,
-    layer_weights=(1.0, 1.0, 0.5, 1.0),
+    layer_weights=(1.0, 1.0, 0.6, 1.0),
     seed=42
 ):
     """Multi-layer Leiden clustering using igraph.
@@ -663,3 +664,245 @@ def get_semantic_ids_multiplex_leiden(
         import traceback
         traceback.print_exc()
         return None, {'error': str(e)}
+
+
+def _get_entailment_probability(model, text1, text2, example=None):
+    """Extract entailment probability from DeBERTa model.
+    
+    Args:
+        model: Entailment model (EntailmentDeberta, EntailmentGPT4, etc.)
+        text1: First text
+        text2: Second text
+        example: Optional example for LLM-based models
+        
+    Returns:
+        Probability of entailment (float in [0, 1])
+    """
+    try:
+        if isinstance(model, EntailmentDeberta):
+            # For DeBERTa, extract softmax probability of entailment class (index 2)
+            model.model.eval()
+            with torch.no_grad():
+                inputs = model.tokenizer(text1, text2, return_tensors="pt", truncation=True, max_length=512).to(DEVICE)
+                outputs = model.model(**inputs)
+                logits = outputs.logits
+                probs = F.softmax(logits, dim=1)[0]  # Softmax over classes
+                # DeBERTa label order: [0=contradiction, 1=neutral, 2=entailment]
+                p_entail = float(probs[2].cpu().item())
+                return p_entail
+        else:
+            # For LLM-based models, fall back to binary score interpretation
+            score = model.check_implication(text1, text2, example=example)
+            return 1.0 if score == 2 else (0.5 if score == 1 else 0.0)
+    except Exception as e:
+        logging.warning(f"_get_entailment_probability failed: {e}")
+        return 0.0
+
+
+def _get_deberta_probabilities(model, text1, text2, example=None):
+    """Extract all three DeBERTa classification probabilities.
+    
+    Args:
+        model: Entailment model (EntailmentDeberta, EntailmentGPT4, etc.)
+        text1: First text
+        text2: Second text
+        example: Optional example for LLM-based models
+        
+    Returns:
+        Tuple of (p_contradiction, p_neutral, p_entailment) each in [0, 1]
+    """
+    try:
+        if isinstance(model, EntailmentDeberta):
+            # For DeBERTa, extract all softmax probabilities
+            model.model.eval()
+            with torch.no_grad():
+                inputs = model.tokenizer(text1, text2, return_tensors="pt", truncation=True, max_length=512).to(DEVICE)
+                outputs = model.model(**inputs)
+                logits = outputs.logits
+                probs = F.softmax(logits, dim=1)[0]  # Softmax over classes
+                # DeBERTa label order: [0=contradiction, 1=neutral, 2=entailment]
+                p_contradiction = float(probs[0].cpu().item())
+                p_neutral = float(probs[1].cpu().item())
+                p_entailment = float(probs[2].cpu().item())
+                return p_contradiction, p_neutral, p_entailment
+        else:
+            # For LLM-based models, fall back to binary score interpretation
+            score = model.check_implication(text1, text2, example=example)
+            if score == 2:
+                return 0.0, 0.0, 1.0
+            elif score == 1:
+                return 0.0, 1.0, 0.0
+            else:
+                return 1.0, 0.0, 0.0
+    except Exception as e:
+        logging.warning(f"_get_deberta_probabilities failed: {e}")
+        return 0.0, 0.0, 0.0
+
+
+def compute_von_neumann_entropy(embeddings, deberta_model, strings_list, example=None):
+    """Compute graph von Neumann entropy using embedding projection.
+    
+    Method:
+    1. Build adjacency matrix A from DeBERTa entailment scores
+    2. Form embedding matrix E (n×d) from SBERT embeddings
+    3. Compute P = E^T A E (projects adjacency through embedding space)
+    4. Normalize P by dividing by trace: P_norm = P / Tr(P)
+    5. Extract eigenvalues λ_i of P_norm
+    6. Von Neumann entropy: S = -∑ λ_i log λ_i
+    
+    Args:
+        embeddings: SBERT embeddings (n_samples, embedding_dim)
+        deberta_model: Entailment model with check_implication() method
+        strings_list: List of response strings
+        example: Optional example for DeBERTa computation
+        
+    Returns:
+        von_neumann_entropy: float, or NaN on error
+        graph_info: dict with adjacency, P matrix, eigenvalues, and computation details
+    """
+    n = len(strings_list)
+    d = embeddings.shape[1]
+    
+    if n < 2:
+        return np.nan, {'error': 'Too few samples for graph'}
+    
+    try:
+        # Step 1: Build adjacency matrix A using DeBERTa entailment probabilities
+        adjacency_matrix = np.zeros((n, n))
+        pairwise_scores = []  # Store detailed pairwise information
+        
+        for i in range(n):
+            for j in range(i+1, n):
+                try:
+                    # Get all three DeBERTa probabilities both directions
+                    p_contra_ij, p_neut_ij, p_entail_ij = _get_deberta_probabilities(deberta_model, strings_list[i], strings_list[j], example)
+                    p_contra_ji, p_neut_ji, p_entail_ji = _get_deberta_probabilities(deberta_model, strings_list[j], strings_list[i], example)
+                    
+                    # Average bidirectional probabilities
+                    p_entail = (p_entail_ij + p_entail_ji) / 2.0
+                    p_neut = (p_neut_ij + p_neut_ji) / 2.0
+                    p_contra = (p_contra_ij + p_contra_ji) / 2.0
+                    
+                    adjacency_matrix[i, j] = p_entail
+                    adjacency_matrix[j, i] = p_entail  # Symmetric
+                    
+                    # Store pairwise information with all three scores
+                    pairwise_scores.append({
+                        'pair': (i, j),
+                        'response_i': strings_list[i],
+                        'response_j': strings_list[j],
+                        'entail_ij': float(p_entail_ij),
+                        'neutral_ij': float(p_neut_ij),
+                        'contradict_ij': float(p_contra_ij),
+                        'entail_ji': float(p_entail_ji),
+                        'neutral_ji': float(p_neut_ji),
+                        'contradict_ji': float(p_contra_ji),
+                        'entail_avg': float(p_entail),
+                        'neutral_avg': float(p_neut),
+                        'contradict_avg': float(p_contra)
+                    })
+                    
+                except Exception as e:
+                    logging.warning(f"DeBERTa probability extraction failed for ({i},{j}): {e}")
+                    adjacency_matrix[i, j] = 0.0
+                    adjacency_matrix[j, i] = 0.0
+                    pairwise_scores.append({
+                        'pair': (i, j),
+                        'response_i': strings_list[i],
+                        'response_j': strings_list[j],
+                        'entail_ij': 0.0,
+                        'neutral_ij': 0.0,
+                        'contradict_ij': 0.0,
+                        'entail_ji': 0.0,
+                        'neutral_ji': 0.0,
+                        'contradict_ji': 0.0,
+                        'entail_avg': 0.0,
+                        'neutral_avg': 0.0,
+                        'contradict_avg': 0.0,
+                        'error': str(e)
+                    })
+        
+        # Ensure no self-loops
+        np.fill_diagonal(adjacency_matrix, 0.0)
+        
+        # Handle NaN/inf in adjacency matrix
+        adjacency_matrix = np.nan_to_num(adjacency_matrix, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        logging.info(f"Adjacency matrix built: {n}×{n}, density={float(adjacency_matrix.sum() / (n*(n-1))):.4f}")
+        
+        # Check if graph is empty
+        if float(adjacency_matrix.sum()) < 1e-12:
+            logging.warning("Von Neumann entropy: adjacency matrix is empty (no edges); returning NaN")
+            return np.nan, {
+                'adjacency_matrix': adjacency_matrix,
+                'error': 'empty_graph'
+            }
+        
+        # Step 2: Form embedding matrix E (n×d)
+        E = embeddings.astype(np.float64)  # Ensure float64 precision
+        
+        # Step 3: Compute P = E^T A E
+        P = E.T @ adjacency_matrix @ E  # Shape: (d, d)
+        
+        logging.info(f"Projection matrix P computed: {P.shape}")
+        
+        # Step 4: Normalize P by dividing by trace
+        trace_P = np.trace(P)
+        
+        if np.abs(trace_P) < 1e-12:
+            logging.warning("Von Neumann entropy: P has near-zero trace; returning NaN")
+            return np.nan, {
+                'adjacency_matrix': adjacency_matrix,
+                'P_matrix': P,
+                'trace_P': trace_P,
+                'error': 'zero_trace'
+            }
+        
+        P_normalized = P / trace_P
+        
+        logging.info(f"Normalized P: trace(P)={trace_P:.6f}, trace(P_norm)={np.trace(P_normalized):.6f}")
+        
+        # Step 5: Extract eigenvalues of P_normalized
+        eigenvalues = np.linalg.eigvalsh(P_normalized)  # Real eigenvalues only (symmetric matrix)
+        
+        # Ensure eigenvalues are non-negative (numerical tolerance)
+        eigenvalues = np.clip(eigenvalues, 0.0, None)
+        
+        # Normalize eigenvalues to form probability distribution
+        # (they should already sum to trace=1, but enforce it)
+        eigenvalues = eigenvalues / (eigenvalues.sum() + 1e-12)
+        
+        logging.info(f"Eigenvalues: min={eigenvalues.min():.6f}, max={eigenvalues.max():.6f}, sum={eigenvalues.sum():.6f}")
+        
+        # Step 6: Compute von Neumann entropy: S = -∑ λ_i log λ_i
+        epsilon = 1e-12
+        valid_eigenvalues = eigenvalues[eigenvalues > epsilon]
+        
+        if len(valid_eigenvalues) == 0:
+            von_neumann_entropy = 0.0
+        else:
+            von_neumann_entropy = -np.sum(valid_eigenvalues * np.log(valid_eigenvalues))
+        
+        graph_info = {
+            'adjacency_matrix': adjacency_matrix,
+            'pairwise_deberta_scores': pairwise_scores,
+            'embedding_matrix': E,
+            'P_matrix': P,
+            'P_normalized': P_normalized,
+            'trace_P': trace_P,
+            'eigenvalues': eigenvalues,
+            'von_neumann_entropy': float(von_neumann_entropy),
+            'n_nodes': n,
+            'embedding_dim': d,
+            'is_psd': np.all(eigenvalues >= -1e-10),
+        }
+        
+        logging.info(f"Von Neumann entropy: {von_neumann_entropy:.4f}")
+        
+        return float(von_neumann_entropy), graph_info
+        
+    except Exception as e:
+        logging.error(f"Von Neumann entropy computation failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return np.nan, {'error': str(e)}
