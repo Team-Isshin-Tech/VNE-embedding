@@ -761,8 +761,6 @@ def compute_von_neumann_entropy(embeddings, deberta_model, strings_list, example
         graph_info: dict with adjacency, P matrix, eigenvalues, and computation details
     """
     n = len(strings_list)
-    d = embeddings.shape[1]
-    
     if n < 2:
         return np.nan, {'error': 'Too few samples for graph'}
     
@@ -838,8 +836,15 @@ def compute_von_neumann_entropy(embeddings, deberta_model, strings_list, example
                 'error': 'empty_graph'
             }
         
-        # Step 2: Form embedding matrix E (n×d)
-        E = embeddings.astype(np.float64)  # Ensure float64 precision
+        # Step 2: Form embedding matrix E as pairwise cosine similarity (n×n)
+        # This keeps matrix dimensions aligned with number of responses, not embedding dim.
+        embeddings_normalized = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12)
+        similarity_matrix = cosine_similarity(embeddings_normalized)
+        # Ensure self-similarity is 1 and handle numerical issues
+        np.fill_diagonal(similarity_matrix, 1.0)
+        similarity_matrix = np.nan_to_num(similarity_matrix, nan=0.0, posinf=1.0, neginf=-1.0)
+        E = similarity_matrix.astype(np.float64)
+        d = E.shape[1]
         
         # Step 3: Compute P = E^T A E
         P = E.T @ adjacency_matrix @ E  # Shape: (d, d)
