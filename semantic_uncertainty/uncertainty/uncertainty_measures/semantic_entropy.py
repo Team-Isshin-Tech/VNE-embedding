@@ -911,3 +911,426 @@ def compute_von_neumann_entropy(embeddings, deberta_model, strings_list, example
         import traceback
         traceback.print_exc()
         return np.nan, {'error': str(e)}
+
+
+def compute_embedding_backup_von_neumann_entropy(embeddings, deberta_model, strings_list, example=None):
+    """Compute adaptive von Neumann entropy: embedding-based if DeBERTa scores are weak.
+    
+    Decision logic:
+    1. Compute DeBERTa probabilities for all pairs
+    2. For each pair, find max score across (entailment, neutral, contradiction)
+    3. Count pairs with max_score < 0.6 (weak confidence)
+    4. If ≥20% of pairs are weak: use embedding cosine similarity matrix directly
+    5. Otherwise: use DeBERTa adjacency matrix directly
+    6. Compute von Neumann entropy directly from eigenvalues: S = -∑ λ_i log λ_i
+    
+    Args:
+        embeddings: SBERT embeddings (n_samples, embedding_dim)
+        deberta_model: Entailment model with check_implication() method
+        strings_list: List of response strings
+        example: Optional example for DeBERTa computation
+        
+    Returns:
+        von_neumann_entropy: float, or NaN on error
+        graph_info: dict with computation details and method used
+    """
+    n = len(strings_list)
+    
+    if n < 2:
+        return np.nan, {'error': 'Too few samples for graph'}
+    
+    try:
+        # Step 1: Compute DeBERTa scores for all pairs to assess confidence
+        max_scores = []
+        
+        for i in range(n):
+            for j in range(i+1, n):
+                try:
+                    p_contra_ij, p_neut_ij, p_entail_ij = _get_deberta_probabilities(deberta_model, strings_list[i], strings_list[j], example)
+                    p_contra_ji, p_neut_ji, p_entail_ji = _get_deberta_probabilities(deberta_model, strings_list[j], strings_list[i], example)
+                    
+                    # Average bidirectional probabilities
+                    p_entail = (p_entail_ij + p_entail_ji) / 2.0
+                    p_neut = (p_neut_ij + p_neut_ji) / 2.0
+                    p_contra = (p_contra_ij + p_contra_ji) / 2.0
+                    
+                    # Find max score for this pair
+                    max_score = max(p_entail, p_neut, p_contra)
+                    max_scores.append(max_score)
+                    
+                except Exception as e:
+                    logging.warning(f"DeBERTa probability extraction failed for ({i},{j}): {e}")
+                    max_scores.append(0.0)
+        
+        # Step 2: Check if >= 20% of pairs have weak confidence (max_score < 0.7)
+        if len(max_scores) > 0:
+            weak_pairs = sum(1 for score in max_scores if score < 0.7)
+            weak_ratio = weak_pairs / len(max_scores)
+        else:
+            weak_ratio = 0.0
+        
+        logging.info(f"Weak DeBERTa scores: {weak_pairs}/{len(max_scores)} pairs ({weak_ratio*100:.1f}%)")
+        
+        # Step 3: Decide which matrix to use and build it
+        use_embedding = weak_ratio >= 0.2
+        
+        if use_embedding:
+            # Use embedding cosine similarity matrix directly
+            logging.info("Using embedding cosine similarity (DeBERTa scores weak)")
+            
+            embeddings_normalized = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12)
+            matrix = cosine_similarity(embeddings_normalized)
+            np.fill_diagonal(matrix, 1.0)
+            # Map cosine similarity from [-1, 1] to [0, 1]
+            matrix = (matrix + 1.0) / 2.0
+            matrix = np.nan_to_num(matrix, nan=0.0, posinf=1.0, neginf=0.0)
+            
+            method_label = 'embedding_backup'
+            
+        else:
+            # Use DeBERTa entailment adjacency matrix directly
+            logging.info("Using DeBERTa adjacency matrix (sufficient confidence)")
+            
+            matrix = np.zeros((n, n))
+            for i in range(n):
+                for j in range(i+1, n):
+                    try:
+                        p_contra_ij, p_neut_ij, p_entail_ij = _get_deberta_probabilities(deberta_model, strings_list[i], strings_list[j], example)
+                        p_contra_ji, p_neut_ji, p_entail_ji = _get_deberta_probabilities(deberta_model, strings_list[j], strings_list[i], example)
+                        
+                        p_entail = (p_entail_ij + p_entail_ji) / 2.0
+                        matrix[i, j] = p_entail
+                        matrix[j, i] = p_entail
+                    except Exception as e:
+                        logging.warning(f"DeBERTa probability extraction failed for ({i},{j}): {e}")
+                        matrix[i, j] = 0.0
+                        matrix[j, i] = 0.0
+            
+            np.fill_diagonal(matrix, 1.0)
+            matrix = np.nan_to_num(matrix, nan=0.0, posinf=1.0, neginf=0.0)
+            
+            method_label = 'deberta'
+        
+        # Check if matrix is empty
+        if float(matrix.sum()) < 1e-12:
+            logging.warning("Matrix is empty (no edges); returning NaN")
+            return np.nan, {
+                'matrix': matrix,
+                'error': 'empty_graph',
+                'method': method_label,
+                'weak_ratio': weak_ratio
+            }
+        
+        # Normalize matrix by trace (density matrix normalization)
+        trace_matrix = np.trace(matrix)
+        if trace_matrix > 1e-12:
+            matrix_normalized = matrix / trace_matrix
+        else:
+            logging.warning("Matrix has near-zero trace; using unnormalized matrix")
+            matrix_normalized = matrix
+        
+        logging.info(f"Matrix trace: {trace_matrix:.6f}, trace(normalized): {np.trace(matrix_normalized):.6f}")
+        
+        # Step 4: Compute von Neumann entropy from eigenvalues of normalized matrix
+        eigenvalues = np.linalg.eigvalsh(matrix_normalized)
+        
+        # Eigenvalues should be non-negative (small negative values are numerical noise from density matrix)
+        eigenvalues = np.maximum(eigenvalues, 0.0)
+        
+        # Normalize eigenvalues to form probability distribution
+        # eigenvalues_sum = eigenvalues.sum()
+        # if eigenvalues_sum < 1e-12:
+        #     eigenvalues_normalized = eigenvalues
+        # else:
+        #     eigenvalues_normalized = eigenvalues / eigenvalues_sum
+        
+        # logging.info(f"Eigenvalues: min={eigenvalues_normalized.min():.6f}, max={eigenvalues_normalized.max():.6f}, sum={eigenvalues_normalized.sum():.6f}")
+        
+        # Compute von Neumann entropy: S = -∑ λ_i log λ_i
+        epsilon = 1e-12
+        valid_eigenvalues = eigenvalues[eigenvalues > epsilon]
+        
+        if len(valid_eigenvalues) == 0:
+            von_neumann_entropy = 0.0
+        else:
+            von_neumann_entropy = -np.sum(valid_eigenvalues * np.log(valid_eigenvalues))
+        
+        graph_info = {
+            'matrix': matrix,
+            'eigenvalues': eigenvalues,
+            'von_neumann_entropy': float(von_neumann_entropy),
+            'n_nodes': n,
+            'method': method_label,
+            'weak_pair_ratio': weak_ratio,
+            'weak_pair_count': weak_pairs if len(max_scores) > 0 else 0,
+            'total_pairs': len(max_scores),
+            'deberta_max_scores': max_scores
+        }
+        
+        logging.info(f"Embedding-backup von Neumann entropy ({method_label}): {von_neumann_entropy:.4f}")
+        
+        return float(von_neumann_entropy), graph_info
+        
+    except Exception as e:
+        logging.error(f"Embedding-backup von Neumann entropy computation failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return np.nan, {'error': str(e)}
+
+
+def compute_embedding_von_neumann_entropy(embeddings, strings_list, example=None):
+    """Compute von Neumann entropy using only embedding cosine similarity matrix.
+    
+    Method:
+    1. Build cosine similarity matrix from SBERT embeddings (n×n)
+    2. Map cosine values from [-1, 1] to [0, 1] range
+    3. Normalize by trace (density matrix normalization)
+    4. Extract eigenvalues of normalized matrix
+    5. Compute von Neumann entropy: S = -∑ λ_i log λ_i
+    
+    This approach uses pure embedding similarity without any entailment scoring.
+    
+    Args:
+        embeddings: SBERT embeddings (n_samples, embedding_dim)
+        strings_list: List of response strings
+        example: Optional example for future extensions (unused currently)
+        
+    Returns:
+        von_neumann_entropy: float, or NaN on error
+        graph_info: dict with matrix, eigenvalues, and computation details
+    """
+    n = len(strings_list)
+    
+    if n < 2:
+        return np.nan, {'error': 'Too few samples for graph'}
+    
+    try:
+        # Step 1: Build cosine similarity matrix from SBERT embeddings
+        logging.info('Computing embedding cosine similarity matrix')
+        
+        embeddings_normalized = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12)
+        matrix = cosine_similarity(embeddings_normalized)
+        
+        # Set diagonal to 1.0 (self-similarity)
+        np.fill_diagonal(matrix, 1.0)
+        
+        # Step 2: Map cosine values from [-1, 1] to [0, 1] range
+        # cosine_similarity ranges in [-1, 1], map to [0, 1]
+        matrix = (matrix + 1.0) / 2.0
+        
+        # Handle NaN/inf values
+        matrix = np.nan_to_num(matrix, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        logging.info(f"Cosine similarity matrix: shape={matrix.shape}, min={matrix.min():.6f}, max={matrix.max():.6f}, mean={matrix.mean():.6f}")
+        
+        # Check if matrix is empty
+        if float(matrix.sum()) < 1e-12:
+            logging.warning("Matrix is empty (no edges); returning NaN")
+            return np.nan, {
+                'matrix': matrix,
+                'error': 'empty_graph',
+                'n_nodes': n
+            }
+        
+        # Step 3: Normalize matrix by trace (density matrix normalization)
+        trace_matrix = np.trace(matrix)
+        if trace_matrix > 1e-12:
+            matrix_normalized = matrix / trace_matrix
+        else:
+            logging.warning("Matrix has near-zero trace; using unnormalized matrix")
+            matrix_normalized = matrix
+        
+        logging.info(f"Matrix trace: {trace_matrix:.6f}, trace(normalized): {np.trace(matrix_normalized):.6f}")
+        
+        # Step 4: Extract eigenvalues of normalized matrix
+        eigenvalues = np.linalg.eigvalsh(matrix_normalized)
+        
+                
+        # Step 5: Compute von Neumann entropy: S = -∑ λ_i log λ_i
+        epsilon = 1e-12
+        valid_eigenvalues = eigenvalues[eigenvalues > epsilon]
+        
+        if len(valid_eigenvalues) == 0:
+            von_neumann_entropy = 0.0
+        else:
+            von_neumann_entropy = -np.sum(valid_eigenvalues * np.log(valid_eigenvalues))
+        
+        graph_info = {
+            'matrix': matrix,
+            'matrix_normalized': matrix_normalized,
+            'eigenvalues': eigenvalues,
+            'von_neumann_entropy': float(von_neumann_entropy),
+            'n_nodes': n,
+            'embedding_dim': embeddings.shape[1],
+            'trace': trace_matrix,
+            'method': 'embedding_only'
+        }
+        
+        logging.info(f"Embedding von Neumann entropy: {von_neumann_entropy:.4f}")
+        
+        return float(von_neumann_entropy), graph_info
+        
+    except Exception as e:
+        logging.error(f"Embedding von Neumann entropy computation failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return np.nan, {'error': str(e)}
+
+
+def compute_deberta_von_neumann_entropy(deberta_model, strings_list, example=None):
+    """Compute von Neumann entropy using only DeBERTa entailment probabilities.
+    
+    Method:
+    1. Build adjacency matrix A from DeBERTa entailment probabilities (bidirectional averaging)
+    2. Normalize by trace (density matrix normalization)
+    3. Extract eigenvalues of normalized matrix
+    4. Compute von Neumann entropy: S = -∑ λ_i log λ_i
+    
+    This approach uses pure DeBERTa classification without any embedding similarity.
+    
+    Args:
+        deberta_model: Entailment model with check_implication() or get_implication_proba() method
+        strings_list: List of response strings
+        example: Optional example for DeBERTa computation
+        
+    Returns:
+        von_neumann_entropy: float, or NaN on error
+        graph_info: dict with adjacency matrix, eigenvalues, and computation details
+    """
+    n = len(strings_list)
+    
+    if n < 2:
+        return np.nan, {'error': 'Too few samples for graph'}
+    
+    try:
+        # Step 1: Build adjacency matrix from DeBERTa entailment probabilities
+        logging.info('Building DeBERTa adjacency matrix')
+        
+        adjacency_matrix = np.zeros((n, n))
+        pairwise_scores = []
+        
+        for i in range(n):
+            for j in range(i+1, n):
+                try:
+                    # Get DeBERTa entailment probabilities both directions
+                    p_contra_ij, p_neut_ij, p_entail_ij = _get_deberta_probabilities(deberta_model, strings_list[i], strings_list[j], example)
+                    p_contra_ji, p_neut_ji, p_entail_ji = _get_deberta_probabilities(deberta_model, strings_list[j], strings_list[i], example)
+                    
+                    # Average bidirectional entailment probabilities
+                    p_entail = (p_entail_ij + p_entail_ji) / 2.0
+                    p_neut = (p_neut_ij + p_neut_ji) / 2.0
+                    p_contra = (p_contra_ij + p_contra_ji) / 2.0
+                    
+                    # Use entailment probability as edge weight
+                    adjacency_matrix[i, j] = p_entail
+                    adjacency_matrix[j, i] = p_entail  # Symmetric
+                    
+                    # Store pairwise information
+                    pairwise_scores.append({
+                        'pair': (i, j),
+                        'response_i': strings_list[i],
+                        'response_j': strings_list[j],
+                        'entail_ij': float(p_entail_ij),
+                        'neutral_ij': float(p_neut_ij),
+                        'contradict_ij': float(p_contra_ij),
+                        'entail_ji': float(p_entail_ji),
+                        'neutral_ji': float(p_neut_ji),
+                        'contradict_ji': float(p_contra_ji),
+                        'entail_avg': float(p_entail),
+                        'neutral_avg': float(p_neut),
+                        'contradict_avg': float(p_contra)
+                    })
+                    
+                except Exception as e:
+                    logging.warning(f"DeBERTa probability extraction failed for ({i},{j}): {e}")
+                    adjacency_matrix[i, j] = 0.0
+                    adjacency_matrix[j, i] = 0.0
+                    pairwise_scores.append({
+                        'pair': (i, j),
+                        'response_i': strings_list[i],
+                        'response_j': strings_list[j],
+                        'entail_ij': 0.0,
+                        'neutral_ij': 0.0,
+                        'contradict_ij': 0.0,
+                        'entail_ji': 0.0,
+                        'neutral_ji': 0.0,
+                        'contradict_ji': 0.0,
+                        'entail_avg': 0.0,
+                        'neutral_avg': 0.0,
+                        'contradict_avg': 0.0,
+                        'error': str(e)
+                    })
+        
+        # Ensure no self-loops
+        np.fill_diagonal(adjacency_matrix, 1.0)
+        
+        # Handle NaN/inf
+        adjacency_matrix = np.nan_to_num(adjacency_matrix, nan=0.0, posinf=1.0, neginf=0.0)
+        
+        logging.info(f"DeBERTa adjacency matrix: shape={adjacency_matrix.shape}, density={float(adjacency_matrix.sum() / (n*(n-1))):.4f}")
+        
+        # Check if matrix is empty
+        if float(adjacency_matrix.sum()) < 1e-12:
+            logging.warning("DeBERTa matrix is empty (no edges); returning NaN")
+            return np.nan, {
+                'adjacency_matrix': adjacency_matrix,
+                'error': 'empty_graph',
+                'n_nodes': n
+            }
+        
+        # Step 2: Normalize matrix by trace (density matrix normalization)
+        trace_matrix = np.trace(adjacency_matrix)
+        if trace_matrix > 1e-12:
+            matrix_normalized = adjacency_matrix / trace_matrix
+        else:
+            logging.warning("Matrix has near-zero trace; using unnormalized matrix")
+            matrix_normalized = adjacency_matrix
+        
+        logging.info(f"Matrix trace: {trace_matrix:.6f}, trace(normalized): {np.trace(matrix_normalized):.6f}")
+        
+        # Step 3: Extract eigenvalues of normalized matrix
+        eigenvalues = np.linalg.eigvalsh(matrix_normalized)
+        
+        # # Eigenvalues should be non-negative (small negative values are numerical noise)
+        # eigenvalues = np.maximum(eigenvalues, 0.0)
+        
+        # # Normalize eigenvalues to form probability distribution
+        # eigenvalues_sum = eigenvalues.sum()
+        # if eigenvalues_sum < 1e-12:
+        #     eigenvalues_normalized = eigenvalues
+        # else:
+        #     eigenvalues_normalized = eigenvalues / eigenvalues_sum
+        
+        # logging.info(f"Eigenvalues: min={eigenvalues_normalized.min():.6f}, max={eigenvalues_normalized.max():.6f}, sum={eigenvalues_normalized.sum():.6f}")
+        
+        # Step 4: Compute von Neumann entropy: S = -∑ λ_i log λ_i
+        epsilon = 1e-12
+        valid_eigenvalues = eigenvalues[eigenvalues > epsilon]
+        
+        if len(valid_eigenvalues) == 0:
+            von_neumann_entropy = 0.0
+        else:
+            von_neumann_entropy = -np.sum(valid_eigenvalues * np.log(valid_eigenvalues))
+        
+        graph_info = {
+            'adjacency_matrix': adjacency_matrix,
+            'matrix_normalized': matrix_normalized,
+            'pairwise_deberta_scores': pairwise_scores,
+            'eigenvalues': eigenvalues,
+            'von_neumann_entropy': float(von_neumann_entropy),
+            'n_nodes': n,
+            'trace': trace_matrix,
+            'method': 'deberta_only'
+        }
+        
+        logging.info(f"DeBERTa von Neumann entropy: {von_neumann_entropy:.4f}")
+        
+        return float(von_neumann_entropy), graph_info
+        
+    except Exception as e:
+        logging.error(f"DeBERTa von Neumann entropy computation failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return np.nan, {'error': str(e)}
+
+

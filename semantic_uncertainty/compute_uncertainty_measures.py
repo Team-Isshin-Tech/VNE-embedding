@@ -13,6 +13,9 @@ from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_e
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_embedding
 from uncertainty.uncertainty_measures.semantic_entropy import get_semantic_ids_multiplex_leiden
 from uncertainty.uncertainty_measures.semantic_entropy import compute_von_neumann_entropy
+from uncertainty.uncertainty_measures.semantic_entropy import compute_embedding_backup_von_neumann_entropy
+from uncertainty.uncertainty_measures.semantic_entropy import compute_embedding_von_neumann_entropy
+from uncertainty.uncertainty_measures.semantic_entropy import compute_deberta_von_neumann_entropy
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id
 from uncertainty.uncertainty_measures.semantic_entropy import logsumexp_by_id_silhouttee
 from uncertainty.uncertainty_measures.semantic_entropy import predictive_entropy
@@ -193,8 +196,7 @@ def main(args):
     count = 0  # pylint: disable=invalid-name
 
     entropies = defaultdict(list)
-    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE',
-            'regular_entropy', 'cluster_assignment_entropy', 'von_neumann_entropy']:
+    for k in ['deberta_SE', 'embedding_SE', 'embedding_backup_von_neumann_entropy', 'embedding_von_neumann_entropy', 'deberta_von_neumann_entropy']:
         entropies.setdefault(k, [])
 
     def is_answerable(generation):
@@ -253,17 +255,17 @@ def main(args):
             for i in log_liks:
                 assert i
 
-            if args.compute_context_entails_response:
-                # Compute context entails answer baseline.
-                entropies['context_entails_response'].append(context_entails_response(
-                    context, responses, entailment_model))
+            # if args.compute_context_entails_response:
+            #     # Compute context entails answer baseline.
+            #     entropies['context_entails_response'].append(context_entails_response(
+            #         context, responses, entailment_model))
 
             if args.condition_on_question and args.entailment_model == 'deberta':
                 responses = [f'{question} {r}' for r in responses]
 
             # ----- compute token-level aggregates once -----
             log_liks_agg = [np.mean(ll) for ll in log_liks]   # avg token log-lik per response
-            entropies['regular_entropy'].append(predictive_entropy(log_liks_agg))
+            # entropies['regular_entropy'].append(predictive_entropy(log_liks_agg))
 
             # ========== 1) DeBERTa (entailment) clustering ==========
             sem_ids_deb = None  # Initialize to prevent UnboundLocalError if try block fails
@@ -306,61 +308,118 @@ def main(args):
             se_emb_plain = predictive_entropy_rao(np.array(probs_plain, dtype=float))
             entropies['embedding_SE'].append(float(se_emb_plain))
 
-            # ========== 3) SBERT auto-K (+ silhouette weighting) ==========
-            probs_sil, avg_silhouette_score = logsumexp_by_id_silhouttee(
-                sem_ids_emb, log_liks_agg, agg='sum_normalized',
-                embeddings=emb_mat, lamda=0.1
-            )
-            se_emb_sil = predictive_entropy_rao_silhouette(np.array(probs_sil, dtype=float))
-            entropies['embedding_silhouttee_SE'].append(float(se_emb_sil))
-            
-            # Store the average silhouette score for histogram
-            if avg_silhouette_score is not None:
-                entropies['avg_silhouette_score'].append(float(avg_silhouette_score))
-            else:
-                entropies['avg_silhouette_score'].append(np.nan)
+            # # ========== 3) SBERT auto-K (+ silhouette weighting) ==========
+            # probs_sil, avg_silhouette_score = logsumexp_by_id_silhouttee(
+            #     sem_ids_emb, log_liks_agg, agg='sum_normalized',
+            #     embeddings=emb_mat, lamda=0.1
+            # )
+            # se_emb_sil = predictive_entropy_rao_silhouette(np.array(probs_sil, dtype=float))
+            # entropies['embedding_silhouttee_SE'].append(float(se_emb_sil))
+            # 
+            # # Store the average silhouette score for histogram
+            # if avg_silhouette_score is not None:
+            #     entropies['avg_silhouette_score'].append(float(avg_silhouette_score))
+            # else:
+            #     entropies['avg_silhouette_score'].append(np.nan)
 
-            # ----- optional: cluster assignment entropy for quick sanity checks -----
-            entropies['cluster_assignment_entropy'].append(cluster_assignment_entropy(sem_ids_emb))
+            # # ----- optional: cluster assignment entropy for quick sanity checks -----
+            # entropies['cluster_assignment_entropy'].append(cluster_assignment_entropy(sem_ids_emb))
 
-            # ========== 4) Multi-layer Leiden clustering ==========
+            # # ========== 4) Multi-layer Leiden clustering ==========
+            # try:
+            #     sem_ids_leiden, leiden_info = get_semantic_ids_multiplex_leiden(
+            #         responses, embeddings=emb_mat, deberta_model=entailment_model,
+            #         example=example, seed=42
+            #     )
+            #     if sem_ids_leiden is not None:
+            #         result_dict['leiden_semantic_ids'].append(sem_ids_leiden)
+            #         log_masses_leiden = logsumexp_by_id(sem_ids_leiden, log_liks_agg, agg='sum_normalized')
+            #         se_leiden = predictive_entropy_rao(np.array(log_masses_leiden, dtype=float))
+            #         entropies['leiden_SE'].append(float(se_leiden))
+            #     else:
+            #         logging.warning("multiplex_leiden returned None; recording NaN. Err=%s", leiden_info.get('error', 'Unknown'))
+            #         entropies['leiden_SE'].append(np.nan)
+            #         result_dict['leiden_semantic_ids'].append("Error")
+            # except Exception as e:
+            #     logging.warning("leiden_SE failed; recording NaN. Err=%s", e)
+            #     entropies['leiden_SE'].append(np.nan)
+            #     result_dict['leiden_semantic_ids'].append("Error")
+
+            # # ========== 5) Von Neumann Entropy ==========
+            # try:
+            #     # Use the already-initialized entailment model (DeBERTa or LLM)
+            #     vn_entropy, vn_info = compute_von_neumann_entropy(
+            #         emb_mat, entailment_model, responses, example=example
+            #     )
+            #     entropies['von_neumann_entropy'].append(float(vn_entropy))
+            #     
+            #     # Store graph info containing pairwise DeBERTa scores for PDF visualization
+            #     if 'von_neumann_graph_info' not in result_dict:
+            #         result_dict['von_neumann_graph_info'] = []
+            #     result_dict['von_neumann_graph_info'].append(vn_info)
+            # except Exception as e:
+            #     logging.warning("von_neumann_entropy failed; recording NaN. Err=%s", e)
+            #     entropies['von_neumann_entropy'].append(np.nan)
+            #     if 'von_neumann_graph_info' not in result_dict:
+            #         result_dict['von_neumann_graph_info'] = []
+            #     result_dict['von_neumann_graph_info'].append({'error': str(e)})
+
+            # ========== 6) Embedding-Backup Von Neumann Entropy ==========
             try:
-                sem_ids_leiden, leiden_info = get_semantic_ids_multiplex_leiden(
-                    responses, embeddings=emb_mat, deberta_model=entailment_model,
-                    example=example, seed=42
-                )
-                if sem_ids_leiden is not None:
-                    result_dict['leiden_semantic_ids'].append(sem_ids_leiden)
-                    log_masses_leiden = logsumexp_by_id(sem_ids_leiden, log_liks_agg, agg='sum_normalized')
-                    se_leiden = predictive_entropy_rao(np.array(log_masses_leiden, dtype=float))
-                    entropies['leiden_SE'].append(float(se_leiden))
-                else:
-                    logging.warning("multiplex_leiden returned None; recording NaN. Err=%s", leiden_info.get('error', 'Unknown'))
-                    entropies['leiden_SE'].append(np.nan)
-                    result_dict['leiden_semantic_ids'].append("Error")
-            except Exception as e:
-                logging.warning("leiden_SE failed; recording NaN. Err=%s", e)
-                entropies['leiden_SE'].append(np.nan)
-                result_dict['leiden_semantic_ids'].append("Error")
-
-            # ========== 5) Von Neumann Entropy ==========
-            try:
-                # Use the already-initialized entailment model (DeBERTa or LLM)
-                vn_entropy, vn_info = compute_von_neumann_entropy(
+                # Adaptive method: uses embedding cosine similarity if DeBERTa scores weak (>=20% weak pairs)
+                eb_vn_entropy, eb_vn_info = compute_embedding_backup_von_neumann_entropy(
                     emb_mat, entailment_model, responses, example=example
                 )
-                entropies['von_neumann_entropy'].append(float(vn_entropy))
+                entropies['embedding_backup_von_neumann_entropy'].append(float(eb_vn_entropy))
                 
-                # Store graph info containing pairwise DeBERTa scores for PDF visualization
-                if 'von_neumann_graph_info' not in result_dict:
-                    result_dict['von_neumann_graph_info'] = []
-                result_dict['von_neumann_graph_info'].append(vn_info)
+                # Store graph info for embedding backup method
+                if 'embedding_backup_von_neumann_graph_info' not in result_dict:
+                    result_dict['embedding_backup_von_neumann_graph_info'] = []
+                result_dict['embedding_backup_von_neumann_graph_info'].append(eb_vn_info)
             except Exception as e:
-                logging.warning("von_neumann_entropy failed; recording NaN. Err=%s", e)
-                entropies['von_neumann_entropy'].append(np.nan)
-                if 'von_neumann_graph_info' not in result_dict:
-                    result_dict['von_neumann_graph_info'] = []
-                result_dict['von_neumann_graph_info'].append({'error': str(e)})
+                logging.warning("embedding_backup_von_neumann_entropy failed; recording NaN. Err=%s", e)
+                entropies['embedding_backup_von_neumann_entropy'].append(np.nan)
+                if 'embedding_backup_von_neumann_graph_info' not in result_dict:
+                    result_dict['embedding_backup_von_neumann_graph_info'] = []
+                result_dict['embedding_backup_von_neumann_graph_info'].append({'error': str(e)})
+
+            # ========== 7) Embedding-Only Von Neumann Entropy ==========
+            try:
+                # Pure embedding cosine similarity (no DeBERTa)
+                emb_only_vn_entropy, emb_only_vn_info = compute_embedding_von_neumann_entropy(
+                    emb_mat, responses, example=example
+                )
+                entropies['embedding_von_neumann_entropy'].append(float(emb_only_vn_entropy))
+                
+                # Store graph info for embedding-only method
+                if 'embedding_von_neumann_graph_info' not in result_dict:
+                    result_dict['embedding_von_neumann_graph_info'] = []
+                result_dict['embedding_von_neumann_graph_info'].append(emb_only_vn_info)
+            except Exception as e:
+                logging.warning("embedding_von_neumann_entropy failed; recording NaN. Err=%s", e)
+                entropies['embedding_von_neumann_entropy'].append(np.nan)
+                if 'embedding_von_neumann_graph_info' not in result_dict:
+                    result_dict['embedding_von_neumann_graph_info'] = []
+                result_dict['embedding_von_neumann_graph_info'].append({'error': str(e)})
+
+            # ========== 8) DeBERTa-Only Von Neumann Entropy ==========
+            try:
+                # Pure DeBERTa entailment probabilities (no embeddings)
+                deberta_only_vn_entropy, deberta_only_vn_info = compute_deberta_von_neumann_entropy(
+                    entailment_model, responses, example=example
+                )
+                entropies['deberta_von_neumann_entropy'].append(float(deberta_only_vn_entropy))
+                
+                # Store graph info for DeBERTa-only method
+                if 'deberta_von_neumann_graph_info' not in result_dict:
+                    result_dict['deberta_von_neumann_graph_info'] = []
+                result_dict['deberta_von_neumann_graph_info'].append(deberta_only_vn_info)
+            except Exception as e:
+                logging.warning("deberta_von_neumann_entropy failed; recording NaN. Err=%s", e)
+                entropies['deberta_von_neumann_entropy'].append(np.nan)
+                if 'deberta_von_neumann_graph_info' not in result_dict:
+                    result_dict['deberta_von_neumann_graph_info'] = []
+                result_dict['deberta_von_neumann_graph_info'].append({'error': str(e)})
 
             # # Compute semantic ids.
             # semantic_ids = get_semantic_ids(
@@ -425,7 +484,7 @@ def main(args):
     y = np.array(result_dict['validation_is_false'], dtype=float)
 
     auroc = {}
-    for k in ['deberta_SE', 'embedding_SE', 'embedding_silhouttee_SE', 'leiden_SE', 'von_neumann_entropy']:
+    for k in ['deberta_SE', 'embedding_SE', 'embedding_backup_von_neumann_entropy', 'embedding_von_neumann_entropy', 'deberta_von_neumann_entropy']:
         s = np.array(entropies[k], dtype=float)
         mask = ~np.isnan(s)
         if mask.sum() > 1 and len(np.unique(y[mask])) > 1:
@@ -435,26 +494,17 @@ def main(args):
 
     logging.info("AUROC (deberta_SE): %.4f", auroc['deberta_SE'])
     logging.info("AUROC (embedding_SE): %.4f", auroc['embedding_SE'])
-    logging.info("AUROC (embedding_silhouttee_SE): %.4f", auroc['embedding_silhouttee_SE'])
-    logging.info("AUROC (leiden_SE): %.4f", auroc['leiden_SE'])
-    logging.info("AUROC (von_neumann_entropy): %.4f", auroc['von_neumann_entropy'])
-
-    # log to W&B
-    wandb.log({
-        "auroc/deberta_SE": auroc['deberta_SE'],
-        "auroc/embedding_SE": auroc['embedding_SE'],
-        "auroc/embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
-        "auroc/leiden_SE": auroc['leiden_SE'],
-        "auroc/von_neumann_entropy": auroc['von_neumann_entropy'],
-    })
+    logging.info("AUROC (embedding_backup_von_neumann_entropy): %.4f", auroc['embedding_backup_von_neumann_entropy'])
+    logging.info("AUROC (embedding_von_neumann_entropy): %.4f", auroc['embedding_von_neumann_entropy'])
+    logging.info("AUROC (deberta_von_neumann_entropy): %.4f", auroc['deberta_von_neumann_entropy'])
 
     # stash in result_dict for analyze step
     result_dict.setdefault('analyze', {}).update({
         "deberta_SE": auroc['deberta_SE'],
         "embedding_SE": auroc['embedding_SE'],
-        "embedding_silhouttee_SE": auroc['embedding_silhouttee_SE'],
-        "leiden_SE": auroc['leiden_SE'],
-        "von_neumann_entropy": auroc['von_neumann_entropy'],
+        "embedding_backup_von_neumann_entropy": auroc['embedding_backup_von_neumann_entropy'],
+        "embedding_von_neumann_entropy": auroc['embedding_von_neumann_entropy'],
+        "deberta_von_neumann_entropy": auroc['deberta_von_neumann_entropy'],
     })
 
 
@@ -482,19 +532,28 @@ def main(args):
 
     if args.compute_p_ik:
         logging.info('Starting training p_ik on train embeddings.')
-        # Train classifier of correct/incorrect from embeddings.
-        p_ik_predictions = get_p_ik(
-            train_embeddings=train_embeddings, is_false=train_is_false,
-            eval_embeddings=validation_embeddings, eval_is_false=validation_is_false)
-        result_dict['uncertainty_measures']['p_ik'] = p_ik_predictions
-        logging.info('Finished training p_ik on train embeddings.')
+        try:
+            # Train classifier of correct/incorrect from embeddings.
+            p_ik_predictions = get_p_ik(
+                train_embeddings=train_embeddings, is_false=train_is_false,
+                eval_embeddings=validation_embeddings, eval_is_false=validation_is_false)
+            result_dict['uncertainty_measures']['p_ik'] = p_ik_predictions
+            logging.info('Finished training p_ik on train embeddings.')
+        except ValueError as e:
+            logging.warning('p_ik training skipped - insufficient class diversity in training data: %s', e)
+            logging.warning('This usually means the model got all training samples correct or all incorrect.')
 
     if args.compute_p_ik_answerable:
-        # Train classifier of answerable/unanswerable.
-        p_ik_predictions = get_p_ik(
-            train_embeddings=train_embeddings, is_false=train_unanswerable,
-            eval_embeddings=validation_embeddings, eval_is_false=validation_unanswerable)
-        result_dict['uncertainty_measures']['p_ik_unanswerable'] = p_ik_predictions
+        logging.info('Starting training p_ik_answerable on train embeddings.')
+        try:
+            # Train classifier of answerable/unanswerable.
+            p_ik_predictions = get_p_ik(
+                train_embeddings=train_embeddings, is_false=train_unanswerable,
+                eval_embeddings=validation_embeddings, eval_is_false=validation_unanswerable)
+            result_dict['uncertainty_measures']['p_ik_unanswerable'] = p_ik_predictions
+            logging.info('Finished training p_ik_answerable on train embeddings.')
+        except ValueError as e:
+            logging.warning('p_ik_answerable training skipped - insufficient class diversity: %s', e)
 
     if args.compute_p_true_in_compute_stage:
         result_dict['uncertainty_measures']['p_false'] = [1 - p for p in p_trues]
